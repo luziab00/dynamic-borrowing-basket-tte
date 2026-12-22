@@ -1,0 +1,1061 @@
+---
+title: "Joint result figures"
+subtitle: "One row per scenario, one column per basket (B1, B2, B3)"
+format:
+  html:
+    toc: true
+    number-sections: true
+    code-fold: true
+    embed-resources: true
+    fig-width: 9
+    fig-height: 8
+execute:
+  message: false
+---
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(ggh4x)
+
+dir.create("results/plots_paper/joint", showWarnings = FALSE, recursive = TRUE)
+dir.create("results/tables_paper", showWarnings = FALSE, recursive = TRUE)
+```
+
+# Settings
+
+```{r}
+#| label: scenarios
+scenario_levels <- c("Global null", "Single alternative", "Partial alternative", "Global alternative")
+
+# Which baskets have a true treatment effect?
+active_baskets <- tribble(
+  ~scenario,             ~B1,   ~B2,   ~B3,
+  "Global null",         FALSE, FALSE, FALSE,
+  "Single alternative",  TRUE,  FALSE, FALSE,
+  "Partial alternative", TRUE,  TRUE,  FALSE,
+  "Global alternative",  TRUE,  TRUE,  TRUE
+) %>%
+  pivot_longer(B1:B3, names_to = "treatment_subgroup", values_to = "active") %>%
+  mutate(scenario = factor(scenario, levels = scenario_levels))
+
+# Columns we need from the result files (no suffix = B1, _T2 = B2, _T3 = B3)
+columns <- c(
+  "design", "method", "trial", "prognostics_effect", "hr", "prev",
+  "prevalence_p1", "prevalence_p2", "prevalence_p3",
+  "test_result", "test_result_T2", "test_result_T3",
+  "test_coeff", "test_coeff_T2", "test_coeff_T3",
+  "bias", "bias_T2", "bias_T3"
+)
+```
+
+```{r}
+#| label: methods
+# Method names as they appear in all result files
+methods <- c(
+  bts_pooled            = "Pooled",
+  bts_filt              = "Shared Control",
+  bts_strat             = "Individual",
+  bts_db_stand_2        = "DB (common baseline)",
+  bts_db_strata_stand_2 = "DB (stratified baseline)"
+)
+
+method_colors <- c(
+  "Pooled"                   = "dodgerblue",
+  "Shared Control"           = "green3",
+  "Individual"               = "orchid2",
+  "DB (common baseline)"     = "firebrick",
+  "DB (stratified baseline)" = "goldenrod1"
+)
+
+method_linetypes <- c(
+  "Pooled"                   = "dashed",
+  "Shared Control"           = "solid",
+  "Individual"               = "solid",
+  "DB (common baseline)"     = "solid",
+  "DB (stratified baseline)" = "solid"
+)
+
+# Baseline variant and inference procedure of each DB method (all at lambda_2)
+inference_methods <- tribble(
+  ~method,                 ~analysis_method, ~inference_method,
+  "bts_db_stand_2",        "Common BL",      "Critical Value",
+  "bts_db_perm",           "Common BL",      "Stand. Permutation",
+  "bts_db_perm2",          "Common BL",      "Cond. Permutation",
+  "bts_db_strata_stand_2", "Strat. BL",      "Critical Value",
+  "bts_db_perm_strat",     "Strat. BL",      "Stand. Permutation",
+  "bts_db_perm2_strat",    "Strat. BL",      "Cond. Permutation"
+) %>%
+  mutate(inference_method = fct_inorder(inference_method))
+```
+
+```{r}
+#| label: theme
+theme_joint <- theme_bw() +
+  theme(
+    legend.position   = "bottom",
+    legend.box.just   = "center",
+    legend.spacing.x  = unit(0.6, "cm"),
+    legend.key.height = unit(0, "cm"),
+    legend.title      = element_text(size = 8),
+    legend.text       = element_text(size = 8),
+    axis.title        = element_text(size = 10),
+    axis.text         = element_text(size = 8),
+    strip.text        = element_text(size = 8),
+    strip.background  = element_rect(fill = "white")
+  )
+```
+
+# Prevalence sweep
+
+## Read the data
+
+20,000 trials per setting. The files are reduced versions of the HPC results and are not in the repository.
+
+```{r}
+#| label: prevalence-data
+prevalence_data <- bind_rows(
+  "No Prognostic Differences" = bind_rows(
+    "Global null"         = read_csv("results/prevalence_hpc/1b.csv.gz") %>% select(any_of(columns)),
+    "Single alternative"  = read_csv("results/prevalence_hpc/3a.csv.gz") %>% select(any_of(columns)),
+    "Partial alternative" = read_csv("results/prevalence_hpc/2a.csv.gz") %>% select(any_of(columns)),
+    "Global alternative"  = read_csv("results/prevalence_hpc/1a.csv.gz") %>% select(any_of(columns)),
+    .id = "scenario"
+  ),
+  "Prognostic Differences" = bind_rows(
+    "Global null"         = read_csv("results/prevalence_hpc/1b_heterog.csv.gz") %>% select(any_of(columns)),
+    "Single alternative"  = read_csv("results/prevalence_hpc/3a_heterog.csv.gz") %>% select(any_of(columns)),
+    "Partial alternative" = read_csv("results/prevalence_hpc/2a_heterog.csv.gz") %>% select(any_of(columns)),
+    "Global alternative"  = read_csv("results/prevalence_hpc/1a_heterog.csv.gz") %>% select(any_of(columns)),
+    .id = "scenario"
+  ),
+  .id = "progn_effect"
+) %>%
+  filter(design == "bts", method %in% names(methods)) %>%
+  mutate(method_label = factor(method, levels = names(methods), labels = methods))
+```
+
+## Rejection rates
+
+```{r}
+#| label: rejection-prevalence
+rejection_prevalence <- prevalence_data %>%
+  mutate(
+    scenario = factor(scenario, levels = scenario_levels),
+    # no result if the model did not fit
+    B1 = ifelse(is.na(test_coeff), NA, test_result),
+    B2 = ifelse(is.na(test_coeff_T2), NA, test_result_T2),
+    B3 = ifelse(is.na(test_coeff_T3), NA, test_result_T3),
+    # pooled is one overall test, so it has the same result in every basket
+    B2 = ifelse(method == "bts_pooled", B1, B2),
+    B3 = ifelse(method == "bts_pooled", B1, B3)
+  ) %>%
+  pivot_longer(B1:B3, names_to = "treatment_subgroup", values_to = "rejected") %>%
+  left_join(active_baskets, by = c("scenario", "treatment_subgroup")) %>%
+  group_by(progn_effect, scenario, treatment_subgroup, active, prevalence_p1, method_label) %>%
+  summarise(
+    rejection = mean(rejected, na.rm = TRUE),
+    n_sim     = sum(!is.na(rejected)),
+    .groups = "drop"
+  )
+```
+
+```{r}
+#| label: fig1
+fig1 <- rejection_prevalence %>%
+  filter(progn_effect == "No Prognostic Differences") %>%
+  ggplot(aes(prevalence_p1, rejection, color = method_label, linetype = method_label)) +
+  geom_rect(data = active_baskets, aes(fill = active),
+            xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf,
+            inherit.aes = FALSE, alpha = 0.06, show.legend = FALSE) +
+  geom_text(data = active_baskets, aes(label = ifelse(active, "H[1]", "H[0]")),
+            x = Inf, y = Inf, hjust = 1.3, vjust = 1.4, size = 3.5,
+            inherit.aes = FALSE, parse = TRUE) +
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "firebrick")) +
+  geom_hline(yintercept = 0.05, color = "grey50", linewidth = 0.3, linetype = "dashed") +
+  geom_line(linewidth = 0.4) +
+  geom_point(size = 0.8) +
+  scale_color_manual(values = method_colors, name = "Method:") +
+  scale_linetype_manual(values = method_linetypes, guide = "none") +
+  scale_y_continuous(limits = c(0, 1)) +
+  facet_grid(scenario ~ treatment_subgroup, scales = "free_y") +
+  # smaller y-axis for the global null
+  facetted_pos_scales(y = list(
+    scenario == "Global null" ~ scale_y_continuous(limits = c(0, 0.2), breaks = scales::breaks_pretty(n = 3))
+  )) +
+  labs(
+    x = expression("B1 prevalence (" * p[1] * "), with " * p[2] * " = " * p[3]),
+    y = "Rejection probability (TIER / power)"
+  ) +
+  theme_joint
+
+fig1
+ggsave("results/plots_paper/joint/fig1_op_char.png", fig1, width = 9, height = 8)
+```
+
+```{r}
+#| label: fig2
+fig2 <- rejection_prevalence %>%
+  filter(progn_effect == "Prognostic Differences") %>%
+  ggplot(aes(prevalence_p1, rejection, color = method_label, linetype = method_label)) +
+  geom_rect(data = active_baskets, aes(fill = active),
+            xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf,
+            inherit.aes = FALSE, alpha = 0.06, show.legend = FALSE) +
+  geom_text(data = active_baskets, aes(label = ifelse(active, "H[1]", "H[0]")),
+            x = Inf, y = Inf, hjust = 1.3, vjust = 1.4, size = 3.5,
+            inherit.aes = FALSE, parse = TRUE) +
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "firebrick")) +
+  geom_hline(yintercept = 0.05, color = "grey50", linewidth = 0.3, linetype = "dashed") +
+  geom_line(linewidth = 0.4) +
+  geom_point(size = 0.8) +
+  scale_color_manual(values = method_colors, name = "Method:") +
+  scale_linetype_manual(values = method_linetypes, guide = "none") +
+  scale_y_continuous(limits = c(0, 1)) +
+  facet_grid(scenario ~ treatment_subgroup, scales = "free_y") +
+  # smaller y-axis for the global null
+  facetted_pos_scales(y = list(
+    scenario == "Global null" ~ scale_y_continuous(limits = c(0, 0.2), breaks = scales::breaks_pretty(n = 3))
+  )) +
+  labs(
+    x = expression("B1 prevalence (" * p[1] * "), with " * p[2] * " = " * p[3]),
+    y = "Rejection probability (TIER / power)"
+  ) +
+  theme_joint
+
+fig2
+ggsave("results/plots_paper/joint/fig2_op_char_prognostic.png", fig2, width = 9, height = 8)
+```
+
+## Bias
+
+```{r}
+#| label: bias-prevalence
+bias_prevalence <- prevalence_data %>%
+  mutate(
+    scenario = factor(scenario, levels = scenario_levels),
+    B1 = bias,
+    # pooled is one overall test, so it has the same bias in every basket
+    B2 = ifelse(method == "bts_pooled", bias, bias_T2),
+    B3 = ifelse(method == "bts_pooled", bias, bias_T3)
+  ) %>%
+  select(-bias) %>%
+  pivot_longer(B1:B3, names_to = "treatment_subgroup", values_to = "bias") %>%
+  group_by(progn_effect, scenario, treatment_subgroup, prevalence_p1, method_label) %>%
+  summarise(
+    bias_se = sd(bias, na.rm = TRUE) / sqrt(sum(!is.na(bias))),
+    bias    = mean(bias, na.rm = TRUE),  # keep last, it overwrites bias
+    .groups = "drop"
+  )
+```
+
+```{r}
+#| label: fig3
+fig3 <- bias_prevalence %>%
+  filter(progn_effect == "No Prognostic Differences", method_label != "Pooled") %>%
+  ggplot(aes(prevalence_p1, bias, color = method_label)) +
+  geom_rect(data = active_baskets, aes(fill = active),
+            xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf,
+            inherit.aes = FALSE, alpha = 0.06, show.legend = FALSE) +
+  geom_text(data = active_baskets, aes(label = ifelse(active, "H[1]", "H[0]")),
+            x = Inf, y = Inf, hjust = 1.3, vjust = 1.4, size = 3.5,
+            inherit.aes = FALSE, parse = TRUE) +
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "firebrick")) +
+  geom_hline(yintercept = 0, color = "grey50", linewidth = 0.3) +
+  geom_errorbar(aes(ymin = bias - bias_se, ymax = bias + bias_se), width = 0.03,
+                linewidth = 0.3, alpha = 0.6, position = position_dodge(width = 0.02)) +
+  geom_line(linewidth = 0.4, position = position_dodge(width = 0.02)) +
+  geom_point(size = 0.8, position = position_dodge(width = 0.02)) +
+  scale_color_manual(values = method_colors, name = "Method:") +
+  facet_grid(scenario ~ treatment_subgroup) +
+  labs(x = expression("B1 prevalence (" * p[1] * "), with " * p[2] * " = " * p[3]), y = "Bias") +
+  theme_joint
+
+fig3
+ggsave("results/plots_paper/joint/fig3_bias.png", fig3, width = 9, height = 8)
+```
+
+```{r}
+#| label: fig3b
+fig3b <- bias_prevalence %>%
+  filter(progn_effect == "No Prognostic Differences", scenario == "Global null", method_label != "Pooled") %>%
+  ggplot(aes(prevalence_p1, bias, color = method_label)) +
+  geom_rect(data = filter(active_baskets, scenario == "Global null"), aes(fill = active),
+            xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf,
+            inherit.aes = FALSE, alpha = 0.06, show.legend = FALSE) +
+  geom_text(data = filter(active_baskets, scenario == "Global null"), aes(label = ifelse(active, "H[1]", "H[0]")),
+            x = Inf, y = Inf, hjust = 1.3, vjust = 1.4, size = 3.5,
+            inherit.aes = FALSE, parse = TRUE) +
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "firebrick")) +
+  geom_hline(yintercept = 0, color = "grey50", linewidth = 0.3) +
+  geom_errorbar(aes(ymin = bias - bias_se, ymax = bias + bias_se), width = 0.03,
+                linewidth = 0.3, alpha = 0.6, position = position_dodge(width = 0.02)) +
+  geom_line(linewidth = 0.4, position = position_dodge(width = 0.02)) +
+  geom_point(size = 0.8, position = position_dodge(width = 0.02)) +
+  scale_color_manual(values = method_colors, name = "Method:") +
+  facet_grid(scenario ~ treatment_subgroup) +
+  labs(x = expression("B1 prevalence (" * p[1] * "), with " * p[2] * " = " * p[3]), y = "Bias") +
+  theme_joint
+
+fig3b
+ggsave("results/plots_paper/joint/fig3b_bias.png", fig3b, width = 9, height = 8)
+```
+
+```{r}
+#| label: fig4-bias
+fig4_bias <- bias_prevalence %>%
+  filter(progn_effect == "Prognostic Differences", method_label != "Pooled") %>%
+  ggplot(aes(prevalence_p1, bias, color = method_label)) +
+  geom_rect(data = active_baskets, aes(fill = active),
+            xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf,
+            inherit.aes = FALSE, alpha = 0.06, show.legend = FALSE) +
+  geom_text(data = active_baskets, aes(label = ifelse(active, "H[1]", "H[0]")),
+            x = Inf, y = Inf, hjust = 1.3, vjust = 1.4, size = 3.5,
+            inherit.aes = FALSE, parse = TRUE) +
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "firebrick")) +
+  geom_hline(yintercept = 0, color = "grey50", linewidth = 0.3) +
+  geom_errorbar(aes(ymin = bias - bias_se, ymax = bias + bias_se), width = 0.03,
+                linewidth = 0.3, alpha = 0.6, position = position_dodge(width = 0.02)) +
+  geom_line(linewidth = 0.4, position = position_dodge(width = 0.02)) +
+  geom_point(size = 0.8, position = position_dodge(width = 0.02)) +
+  scale_color_manual(values = method_colors, name = "Method:") +
+  facet_grid(scenario ~ treatment_subgroup) +
+  labs(x = expression("B1 prevalence (" * p[1] * "), with " * p[2] * " = " * p[3]), y = "Bias") +
+  theme_joint
+
+fig4_bias
+ggsave("results/plots_paper/joint/fig4_bias_prognostic.png", fig4_bias, width = 9, height = 8)
+```
+
+## Tables
+
+```{r}
+#| label: prevalence-tables
+rates <- rejection_prevalence %>%
+  left_join(bias_prevalence,
+            by = c("progn_effect", "scenario", "treatment_subgroup", "prevalence_p1", "method_label")) %>%
+  mutate(rejection = round(rejection, 3), bias = round(bias, 3)) %>%
+  select(progn_effect, scenario, treatment_subgroup, active, prevalence_p1, method_label,
+         rejection, bias, n_sim)
+
+write_csv(rates, "results/plots_paper/rejection_rates_long.csv")
+
+# One column per method
+rates_wide <- rates %>%
+  select(-bias, -n_sim) %>%
+  pivot_wider(names_from = method_label, values_from = rejection)
+
+write_csv(rates_wide, "results/plots_paper/rejection_rates_wide.csv")
+```
+
+## Inference procedures
+
+These files contain both prognostic settings and the permutation tests.
+
+```{r}
+#| label: permutation-data
+permutation_data <- bind_rows(
+  "Global null"         = readRDS("results/simulation_analysis_1b/combined_iterations_200826.rds") %>% select(any_of(columns)),
+  "Single alternative"  = readRDS("results/simulation_analysis_3a/combined_iterations_080926.rds") %>% select(any_of(columns)),
+  "Partial alternative" = readRDS("results/simulation_analysis_2a/combined_iterations_020926.rds") %>% select(any_of(columns)),
+  "Global alternative"  = readRDS("results/simulation_analysis_1a/combined_iterations_190826.rds") %>% select(any_of(columns)),
+  .id = "scenario"
+) %>%
+  filter(design == "bts") %>%
+  mutate(progn_effect = case_when(
+    prognostics_effect == "no_prog"        ~ "No Prognostic Differences",
+    prognostics_effect == "t1_worst_progn" ~ "Prognostic Differences"
+  )) %>%
+  mutate(
+    scenario = factor(scenario, levels = scenario_levels),
+    # no result if the model did not fit
+    B1 = ifelse(is.na(test_coeff), NA, test_result),
+    B2 = ifelse(is.na(test_coeff_T2), NA, test_result_T2),
+    B3 = ifelse(is.na(test_coeff_T3), NA, test_result_T3),
+    # pooled is one overall test, so it has the same result in every basket
+    B2 = ifelse(method == "bts_pooled", B1, B2),
+    B3 = ifelse(method == "bts_pooled", B1, B3)
+  ) %>%
+  pivot_longer(B1:B3, names_to = "treatment_subgroup", values_to = "rejected") %>%
+  left_join(active_baskets, by = c("scenario", "treatment_subgroup"))
+
+# Which methods are in these files?
+count(permutation_data, method)
+```
+
+```{r}
+#| label: rejection-inference
+rejection_inference <- permutation_data %>%
+  inner_join(inference_methods, by = "method") %>%
+  group_by(scenario, progn_effect, prevalence_p1, treatment_subgroup, active,
+           analysis_method, inference_method) %>%
+  summarise(rejection = mean(rejected, na.rm = TRUE), .groups = "drop")
+
+rejection_inference %>%
+  mutate(rejection = round(rejection, 3)) %>%
+  pivot_wider(names_from = c(analysis_method, inference_method), values_from = rejection) %>%
+  write_csv("results/tables_paper/rejection_rates_inference.csv")
+```
+
+```{r}
+#| label: fig4-inference
+fig4_inference <- rejection_inference %>%
+  filter(progn_effect == "No Prognostic Differences") %>%
+  ggplot(aes(prevalence_p1, rejection, color = analysis_method,
+             linetype = inference_method, shape = inference_method)) +
+  geom_rect(data = active_baskets, aes(fill = active),
+            xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf,
+            inherit.aes = FALSE, alpha = 0.06, show.legend = FALSE) +
+  geom_text(data = active_baskets, aes(label = ifelse(active, "H[1]", "H[0]")),
+            x = Inf, y = Inf, hjust = 1.3, vjust = 1.4, size = 3.5,
+            inherit.aes = FALSE, parse = TRUE) +
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "firebrick")) +
+  geom_hline(yintercept = 0.05, color = "grey50", linewidth = 0.3, linetype = "dotted") +
+  geom_line(linewidth = 0.4) +
+  geom_point(size = 1) +
+  scale_color_manual(values = c("Common BL" = "firebrick", "Strat. BL" = "goldenrod1"),
+                     name = "Baseline variant:") +
+  scale_linetype_manual(values = c("Critical Value" = "solid", "Stand. Permutation" = "dashed",
+                                   "Cond. Permutation" = "dotted"),
+                        name = "Inference procedure:") +
+  scale_shape_manual(values = c("Critical Value" = 16, "Stand. Permutation" = 4,
+                                "Cond. Permutation" = 17),
+                     name = "Inference procedure:") +
+  scale_y_continuous(limits = c(0, 1)) +
+  facet_grid(scenario ~ treatment_subgroup) +
+  guides(
+    linetype = guide_legend(order = 1, nrow = 2, keywidth = unit(0.8, "cm")),
+    shape    = guide_legend(order = 1, nrow = 2, keywidth = unit(0.8, "cm")),
+    color    = guide_legend(order = 2, nrow = 2, keywidth = unit(0.5, "cm"),
+                            override.aes = list(shape = NA, linewidth = 0.5))
+  ) +
+  labs(
+    x = expression("B1 prevalence (" * p[1] * "), with " * p[2] * " = " * p[3]),
+    y = "Rejection probability (TIER / power)"
+  ) +
+  theme_joint
+
+fig4_inference
+ggsave("results/plots_paper/joint/fig4_inference_procedures.png", fig4_inference, width = 9, height = 8)
+```
+
+```{r}
+#| label: fig5-inference
+fig5_inference <- rejection_inference %>%
+  filter(progn_effect == "Prognostic Differences") %>%
+  ggplot(aes(prevalence_p1, rejection, color = analysis_method,
+             linetype = inference_method, shape = inference_method)) +
+  geom_rect(data = active_baskets, aes(fill = active),
+            xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf,
+            inherit.aes = FALSE, alpha = 0.06, show.legend = FALSE) +
+  geom_text(data = active_baskets, aes(label = ifelse(active, "H[1]", "H[0]")),
+            x = Inf, y = Inf, hjust = 1.3, vjust = 1.4, size = 3.5,
+            inherit.aes = FALSE, parse = TRUE) +
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "firebrick")) +
+  geom_hline(yintercept = 0.05, color = "grey50", linewidth = 0.3, linetype = "dotted") +
+  geom_line(linewidth = 0.4) +
+  geom_point(size = 1) +
+  scale_color_manual(values = c("Common BL" = "firebrick", "Strat. BL" = "goldenrod1"),
+                     name = "Baseline variant:") +
+  scale_linetype_manual(values = c("Critical Value" = "solid", "Stand. Permutation" = "dashed",
+                                   "Cond. Permutation" = "dotted"),
+                        name = "Inference procedure:") +
+  scale_shape_manual(values = c("Critical Value" = 16, "Stand. Permutation" = 4,
+                                "Cond. Permutation" = 17),
+                     name = "Inference procedure:") +
+  scale_y_continuous(limits = c(0, 1)) +
+  facet_grid(scenario ~ treatment_subgroup) +
+  guides(
+    linetype = guide_legend(order = 1, nrow = 2, keywidth = unit(0.8, "cm")),
+    shape    = guide_legend(order = 1, nrow = 2, keywidth = unit(0.8, "cm")),
+    color    = guide_legend(order = 2, nrow = 2, keywidth = unit(0.5, "cm"),
+                            override.aes = list(shape = NA, linewidth = 0.5))
+  ) +
+  labs(
+    x = expression("B1 prevalence (" * p[1] * "), with " * p[2] * " = " * p[3]),
+    y = "Rejection probability (TIER / power)"
+  ) +
+  theme_joint
+
+fig5_inference
+ggsave("results/plots_paper/joint/fig5_inference_procedures_prognostic.png", fig5_inference, width = 9, height = 8)
+```
+
+## FWER and disjunctive power
+
+```{r}
+#| label: fwer
+# FWER: at least one rejection among the null baskets of a trial
+# Disjunctive power: at least one rejection among the active baskets of a trial
+fwer <- prevalence_data %>%
+  mutate(
+    scenario = factor(scenario, levels = scenario_levels),
+    B1 = as.logical(test_result),
+    # pooled is one overall test, so it has the same result in every basket
+    B2 = ifelse(method == "bts_pooled", B1, as.logical(test_result_T2)),
+    B3 = ifelse(method == "bts_pooled", B1, as.logical(test_result_T3)),
+    FWER = case_when(
+      scenario == "Global null"         ~ B1 | B2 | B3,
+      scenario == "Single alternative"  ~ B2 | B3,
+      scenario == "Partial alternative" ~ B3
+    ),
+    `Disjunctive power` = case_when(
+      scenario == "Single alternative"  ~ B1,
+      scenario == "Partial alternative" ~ B1 | B2,
+      scenario == "Global alternative"  ~ B1 | B2 | B3
+    )
+  ) %>%
+  group_by(scenario, progn_effect, prevalence_p1, method_label) %>%
+  summarise(FWER = mean(FWER), `Disjunctive power` = mean(`Disjunctive power`), .groups = "drop") %>%
+  pivot_longer(c(FWER, `Disjunctive power`), names_to = "metric", values_to = "rate") %>%
+  filter(!is.na(rate)) %>%
+  mutate(metric = factor(metric, levels = c("FWER", "Disjunctive power")))
+```
+
+```{r}
+#| label: fig5-fwer
+#| fig-width: 7
+#| fig-height: 11
+fig5_fwer <- ggplot(fwer, aes(prevalence_p1, rate, color = method_label)) +
+  # alpha line only in the FWER column
+  geom_hline(data = tibble(metric = factor("FWER", levels = c("FWER", "Disjunctive power"))),
+             aes(yintercept = 0.05), color = "grey50", linewidth = 0.3, linetype = "dashed") +
+  geom_line(linewidth = 0.4) +
+  geom_point(size = 0.8) +
+  scale_color_manual(values = method_colors, name = "Method:") +
+  scale_y_continuous(limits = c(0, 1)) +
+  facet_grid(scenario + progn_effect ~ metric, labeller = labeller(progn_effect = label_wrap_gen(15))) +
+  guides(color = guide_legend(nrow = 2)) +
+  labs(x = expression("B1 prevalence (" * p[1] * "), with " * p[2] * " = " * p[3]), y = NULL) +
+  theme_joint
+
+fig5_fwer
+ggsave("results/plots_paper/joint/fig5_fwer_disjunctive_power.png", fig5_fwer, width = 7, height = 11)
+```
+
+# Treatment effect sweep
+
+## Read the data
+
+20,000 trials per setting, equal prevalence. The files are reduced versions of the HPC results and are not in the repository; `plots/prepare_hr_hpc.R` creates them.
+
+```{r}
+#| label: hr-full-data
+hr_full <- bind_rows(
+  "No Prognostic Differences" = bind_rows(
+    "Single alternative"  = read_csv("results/hr_hpc/3a.csv.gz") %>% select(any_of(columns)),
+    "Partial alternative" = read_csv("results/hr_hpc/2a.csv.gz") %>% select(any_of(columns)),
+    "Global alternative"  = read_csv("results/hr_hpc/1a.csv.gz") %>% select(any_of(columns)),
+    .id = "scenario"
+  ),
+  "Prognostic Differences" = bind_rows(
+    "Single alternative"  = read_csv("results/hr_hpc/3a_heterog.csv.gz") %>% select(any_of(columns)),
+    "Partial alternative" = read_csv("results/hr_hpc/2a_heterog.csv.gz") %>% select(any_of(columns)),
+    "Global alternative"  = read_csv("results/hr_hpc/1a_heterog.csv.gz") %>% select(any_of(columns)),
+    .id = "scenario"
+  ),
+  .id = "progn_effect"
+) %>%
+  filter(design == "bts", method %in% names(methods)) %>%
+  mutate(
+    method_label = factor(method, levels = names(methods), labels = methods),
+    scenario = factor(scenario, levels = scenario_levels),
+    # no result if the model did not fit
+    B1 = ifelse(is.na(test_coeff), NA, test_result),
+    B2 = ifelse(is.na(test_coeff_T2), NA, test_result_T2),
+    B3 = ifelse(is.na(test_coeff_T3), NA, test_result_T3),
+    # pooled is one overall test, so it has the same result in every basket
+    B2 = ifelse(method == "bts_pooled", B1, B2),
+    B3 = ifelse(method == "bts_pooled", B1, B3)
+  ) %>%
+  pivot_longer(B1:B3, names_to = "treatment_subgroup", values_to = "rejected") %>%
+  left_join(active_baskets, by = c("scenario", "treatment_subgroup"))
+
+# Trials per point: should be 20,000 everywhere
+count(hr_full, progn_effect, scenario, hr, method_label, treatment_subgroup) %>% count(n)
+```
+
+## No prognostic differences
+
+```{r}
+#| label: hr-data
+hr_data <- bind_rows(
+  "Single alternative"  = read_csv("results/simulation_analysis_3a_hr/simulation_results_all_new.csv.gz") %>% select(any_of(columns)),
+  "Partial alternative" = read_csv("results/simulation_analysis_2a_hr/simulation_results_all_new.csv.gz") %>% select(any_of(columns)),
+  "Global alternative"  = read_csv("results/simulation_analysis_1a_hr/simulation_results_all_new.csv.gz") %>% select(any_of(columns)),
+  .id = "scenario"
+) %>%
+  filter(design == "bts", method %in% names(methods)) %>%
+  mutate(method_label = factor(method, levels = names(methods), labels = methods)) %>%
+  mutate(
+    scenario = factor(scenario, levels = scenario_levels),
+    # no result if the model did not fit
+    B1 = ifelse(is.na(test_coeff), NA, test_result),
+    B2 = ifelse(is.na(test_coeff_T2), NA, test_result_T2),
+    B3 = ifelse(is.na(test_coeff_T3), NA, test_result_T3),
+    # pooled is one overall test, so it has the same result in every basket
+    B2 = ifelse(method == "bts_pooled", B1, B2),
+    B3 = ifelse(method == "bts_pooled", B1, B3)
+  ) %>%
+  pivot_longer(B1:B3, names_to = "treatment_subgroup", values_to = "rejected") %>%
+  left_join(active_baskets, by = c("scenario", "treatment_subgroup"))
+```
+
+The older server runs below (`hr_data`, 2,000 trials) are only used for the figures per prevalence and prognostic setting at the end of this section. They contain three prognostic settings.
+
+```{r}
+#| label: check-prognostic-settings
+count(hr_data, scenario, prognostics_effect)
+```
+
+```{r}
+#| label: rejection-hr
+rejection_hr <- hr_full %>%
+  filter(progn_effect == "No Prognostic Differences") %>%
+  group_by(scenario, treatment_subgroup, active, method_label, hr) %>%
+  summarise(
+    n_missing = sum(is.na(rejected)),
+    n_valid   = sum(!is.na(rejected)),
+    rejection = mean(rejected, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+write_csv(rejection_hr, "results/plots_paper/joint/fig1b_op_char_hr.csv")
+```
+
+```{r}
+#| label: fig1b
+fig1b <- rejection_hr %>%
+  ggplot(aes(log(hr), rejection, color = method_label, linetype = method_label)) +
+  geom_rect(data = filter(active_baskets, scenario != "Global null"), aes(fill = active),
+            xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf,
+            inherit.aes = FALSE, alpha = 0.06, show.legend = FALSE) +
+  geom_text(data = filter(active_baskets, scenario != "Global null"), aes(label = ifelse(active, "H[1]", "H[0]")),
+            x = Inf, y = Inf, hjust = 1.3, vjust = 1.4, size = 3.5,
+            inherit.aes = FALSE, parse = TRUE) +
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "firebrick")) +
+  geom_hline(yintercept = 0.05, color = "grey50", linewidth = 0.3, linetype = "dashed") +
+  geom_line(linewidth = 0.4) +
+  geom_point(size = 0.8) +
+  scale_color_manual(values = method_colors, name = "Method:") +
+  scale_linetype_manual(values = method_linetypes, guide = "none") +
+  scale_y_continuous(limits = c(0, 1)) +
+  facet_grid(scenario ~ treatment_subgroup) +
+  labs(
+    x = "Treatment effect (log HR) of active basket(s), null basket(s) fixed at 0",
+    y = "Rejection probability (TIER / power)"
+  ) +
+  theme_joint
+
+fig1b
+ggsave("results/plots_paper/joint/fig1b_op_char_hr.png", fig1b, width = 9, height = 8)
+```
+
+## Prognostic differences
+
+`hr_data_progn` (older runs, 2,000 trials, 10 permutations) is still used for the inference figure with prognostic differences further down.
+
+```{r}
+#| label: hr-data-progn
+hr_data_progn <- bind_rows(
+  "Single alternative"  = readRDS("results/simulation_analysis_3a_hr_heterog/combined_iterations_200826_progn.rds") %>% select(any_of(columns)),
+  "Partial alternative" = readRDS("results/simulation_analysis_2a_hr_heterog/combined_iterations_190826_progn.rds") %>% select(any_of(columns)),
+  "Global alternative"  = readRDS("results/simulation_analysis_1a_hr_heterog/combined_iterations_190826_progn.rds") %>% select(any_of(columns)),
+  .id = "scenario"
+) %>%
+  filter(design == "bts", prev == "equal") %>%
+  mutate(
+    scenario = factor(scenario, levels = scenario_levels),
+    # no result if the model did not fit
+    B1 = ifelse(is.na(test_coeff), NA, test_result),
+    B2 = ifelse(is.na(test_coeff_T2), NA, test_result_T2),
+    B3 = ifelse(is.na(test_coeff_T3), NA, test_result_T3),
+    # pooled is one overall test, so it has the same result in every basket
+    B2 = ifelse(method == "bts_pooled", B1, B2),
+    B3 = ifelse(method == "bts_pooled", B1, B3)
+  ) %>%
+  pivot_longer(B1:B3, names_to = "treatment_subgroup", values_to = "rejected") %>%
+  left_join(active_baskets, by = c("scenario", "treatment_subgroup"))
+```
+
+```{r}
+#| label: rejection-hr-progn
+rejection_hr_progn <- hr_full %>%
+  filter(progn_effect == "Prognostic Differences") %>%
+  group_by(scenario, treatment_subgroup, active, method_label, hr) %>%
+  summarise(
+    n_missing = sum(is.na(rejected)),
+    n_valid   = sum(!is.na(rejected)),
+    rejection = mean(rejected, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+write_csv(rejection_hr_progn, "results/plots_paper/joint/fig1b_op_char_hr_progn.csv")
+```
+
+```{r}
+#| label: fig1b-progn
+fig1b_progn <- rejection_hr_progn %>%
+  ggplot(aes(log(hr), rejection, color = method_label, linetype = method_label)) +
+  geom_rect(data = filter(active_baskets, scenario != "Global null"), aes(fill = active),
+            xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf,
+            inherit.aes = FALSE, alpha = 0.06, show.legend = FALSE) +
+  geom_text(data = filter(active_baskets, scenario != "Global null"), aes(label = ifelse(active, "H[1]", "H[0]")),
+            x = Inf, y = Inf, hjust = 1.3, vjust = 1.4, size = 3.5,
+            inherit.aes = FALSE, parse = TRUE) +
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "firebrick")) +
+  geom_hline(yintercept = 0.05, color = "grey50", linewidth = 0.3, linetype = "dashed") +
+  geom_line(linewidth = 0.4) +
+  geom_point(size = 0.8) +
+  scale_color_manual(values = method_colors, name = "Method:") +
+  scale_linetype_manual(values = method_linetypes, guide = "none") +
+  scale_y_continuous(limits = c(0, 1)) +
+  facet_grid(scenario ~ treatment_subgroup) +
+  labs(
+    x = "Treatment effect (log HR) of active basket(s), null basket(s) fixed at 0",
+    y = "Rejection probability (TIER / power)"
+  ) +
+  theme_joint
+
+fig1b_progn
+ggsave("results/plots_paper/joint/fig1b_op_char_delta_progn.png", fig1b_progn, width = 9, height = 8)
+```
+
+## Every prognostic and prevalence setting
+
+```{r}
+#| label: rejection-settings
+rejection_settings <- hr_data %>%
+  mutate(
+    # both spellings occur in the data ("Progostic" in 3a and 2a, "Prognostic" in 1a)
+    progn = case_when(
+      prognostics_effect == "No Progostic Effect"  ~ "No prognostic differences",
+      prognostics_effect == "No Prognostic Effect" ~ "No prognostic differences",
+      prognostics_effect == "Progn. T1 worst"      ~ "B1 worst prognosis",
+      prognostics_effect == "Progn. T1 best"       ~ "B1 best prognosis"
+    ),
+    prevalence = sprintf("p = (%.2f, %.2f, %.2f)", prevalence_p1, prevalence_p2, prevalence_p3)
+  ) %>%
+  group_by(progn, prevalence, scenario, treatment_subgroup, active, method_label, hr) %>%
+  summarise(
+    rejection = mean(rejected, na.rm = TRUE),
+    n_valid   = sum(!is.na(rejected)),
+    .groups = "drop"
+  )
+
+stopifnot(!anyNA(rejection_settings$progn))  # every prognostic setting has a label
+count(rejection_settings, n_valid)           # replicates per point
+```
+
+```{r}
+#| label: figs-settings
+# One figure per setting
+settings <- distinct(rejection_settings, progn, prevalence)
+
+for (i in 1:nrow(settings)) {
+  fig <- rejection_settings %>%
+    filter(progn == settings$progn[i], prevalence == settings$prevalence[i]) %>%
+    ggplot(aes(log(hr), rejection, color = method_label, linetype = method_label)) +
+    geom_rect(data = filter(active_baskets, scenario != "Global null"), aes(fill = active),
+              xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf,
+              inherit.aes = FALSE, alpha = 0.06, show.legend = FALSE) +
+    geom_text(data = filter(active_baskets, scenario != "Global null"), aes(label = ifelse(active, "H[1]", "H[0]")),
+              x = Inf, y = Inf, hjust = 1.3, vjust = 1.4, size = 3.5,
+              inherit.aes = FALSE, parse = TRUE) +
+    scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "firebrick")) +
+    geom_hline(yintercept = 0.05, color = "grey50", linewidth = 0.3, linetype = "dashed") +
+    geom_line(linewidth = 0.4) +
+    geom_point(size = 0.8) +
+    scale_color_manual(values = method_colors, name = "Method:") +
+    scale_linetype_manual(values = method_linetypes, guide = "none") +
+    scale_y_continuous(limits = c(0, 1)) +
+    facet_grid(scenario ~ treatment_subgroup) +
+    labs(
+      x = "Treatment effect (log HR) of active basket(s), null basket(s) fixed at 0",
+      y = "Rejection probability (TIER / power)"
+    ) +
+    theme_joint
+
+  print(fig)
+
+  # e.g. rej_B1_worst_prognosis_p_0_33_0_33_0_33_.png
+  file_name <- paste(settings$progn[i], settings$prevalence[i])
+  file_name <- str_replace_all(file_name, "[^A-Za-z0-9]+", "_")
+  ggsave(paste0("results/plots_paper/joint/rej_", file_name, ".png"), fig, width = 9, height = 8)
+}
+```
+
+## Inference procedures, no prognostic differences
+
+```{r}
+#| label: hr-data-noprogn
+hr_data_noprogn <- bind_rows(
+  "Single alternative"  = readRDS("results/simulation_analysis_3a_hr/combined_iterations_190826_relabel.rds") %>% select(any_of(columns)),
+  "Partial alternative" = readRDS("results/simulation_analysis_2a_hr/combined_iterations_190826_relabel.rds") %>% select(any_of(columns)),
+  "Global alternative"  = readRDS("results/simulation_analysis_1a_hr/combined_iterations_190826_relabel.rds") %>% select(any_of(columns)),
+  .id = "scenario"
+) %>%
+  filter(design == "bts", prev == "equal") %>%
+  mutate(
+    scenario = factor(scenario, levels = scenario_levels),
+    # no result if the model did not fit
+    B1 = ifelse(is.na(test_coeff), NA, test_result),
+    B2 = ifelse(is.na(test_coeff_T2), NA, test_result_T2),
+    B3 = ifelse(is.na(test_coeff_T3), NA, test_result_T3),
+    # pooled is one overall test, so it has the same result in every basket
+    B2 = ifelse(method == "bts_pooled", B1, B2),
+    B3 = ifelse(method == "bts_pooled", B1, B3)
+  ) %>%
+  pivot_longer(B1:B3, names_to = "treatment_subgroup", values_to = "rejected") %>%
+  left_join(active_baskets, by = c("scenario", "treatment_subgroup"))
+```
+
+```{r}
+#| label: rejection-inference-hr-noprogn
+rejection_inference_hr_noprogn <- hr_data_noprogn %>%
+  inner_join(inference_methods, by = "method") %>%
+  group_by(scenario, treatment_subgroup, active, analysis_method, inference_method, hr) %>%
+  summarise(rejection = mean(rejected, na.rm = TRUE), .groups = "drop")
+```
+
+```{r}
+#| label: fig6-noprogn
+fig6_noprogn <- rejection_inference_hr_noprogn %>%
+  ggplot(aes(log(hr), rejection, color = analysis_method,
+             linetype = inference_method, shape = inference_method)) +
+  geom_rect(data = filter(active_baskets, scenario != "Global null"), aes(fill = active),
+            xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf,
+            inherit.aes = FALSE, alpha = 0.06, show.legend = FALSE) +
+  geom_text(data = filter(active_baskets, scenario != "Global null"), aes(label = ifelse(active, "H[1]", "H[0]")),
+            x = Inf, y = Inf, hjust = 1.3, vjust = 1.4, size = 3.5,
+            inherit.aes = FALSE, parse = TRUE) +
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "firebrick")) +
+  geom_hline(yintercept = 0.05, color = "grey50", linewidth = 0.3, linetype = "dotted") +
+  geom_line(linewidth = 0.4) +
+  geom_point(size = 1) +
+  scale_color_manual(values = c("Common BL" = "firebrick", "Strat. BL" = "goldenrod1"),
+                     name = "Baseline variant:") +
+  scale_linetype_manual(values = c("Critical Value" = "solid", "Stand. Permutation" = "dashed",
+                                   "Cond. Permutation" = "dotted"),
+                        name = "Inference procedure:") +
+  scale_shape_manual(values = c("Critical Value" = 16, "Stand. Permutation" = 4,
+                                "Cond. Permutation" = 17),
+                     name = "Inference procedure:") +
+  scale_y_continuous(limits = c(0, 1)) +
+  facet_grid(scenario ~ treatment_subgroup) +
+  labs(
+    x = "Treatment effect (log HR) of active basket(s), null basket(s) fixed at 0",
+    y = "Rejection probability (TIER / power)"
+  ) +
+  theme_joint
+
+fig6_noprogn
+ggsave("results/plots_paper/joint/fig6_inference_baseline_delta_noprogn.png", fig6_noprogn, width = 9, height = 8)
+```
+
+## Inference procedures, prognostic differences
+
+```{r}
+#| label: rejection-inference-hr-progn
+rejection_inference_hr_progn <- hr_data_progn %>%
+  inner_join(inference_methods, by = "method") %>%
+  group_by(scenario, treatment_subgroup, active, analysis_method, inference_method, hr) %>%
+  summarise(rejection = mean(rejected, na.rm = TRUE), .groups = "drop")
+```
+
+```{r}
+#| label: fig6-progn
+fig6_progn <- rejection_inference_hr_progn %>%
+  ggplot(aes(log(hr), rejection, color = analysis_method,
+             linetype = inference_method, shape = inference_method)) +
+  geom_rect(data = filter(active_baskets, scenario != "Global null"), aes(fill = active),
+            xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf,
+            inherit.aes = FALSE, alpha = 0.06, show.legend = FALSE) +
+  geom_text(data = filter(active_baskets, scenario != "Global null"), aes(label = ifelse(active, "H[1]", "H[0]")),
+            x = Inf, y = Inf, hjust = 1.3, vjust = 1.4, size = 3.5,
+            inherit.aes = FALSE, parse = TRUE) +
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "firebrick")) +
+  geom_hline(yintercept = 0.05, color = "grey50", linewidth = 0.3, linetype = "dotted") +
+  geom_line(linewidth = 0.4) +
+  geom_point(size = 1) +
+  scale_color_manual(values = c("Common BL" = "firebrick", "Strat. BL" = "goldenrod1"),
+                     name = "Baseline variant:") +
+  scale_linetype_manual(values = c("Critical Value" = "solid", "Stand. Permutation" = "dashed",
+                                   "Cond. Permutation" = "dotted"),
+                        name = "Inference procedure:") +
+  scale_shape_manual(values = c("Critical Value" = 16, "Stand. Permutation" = 4,
+                                "Cond. Permutation" = 17),
+                     name = "Inference procedure:") +
+  scale_y_continuous(limits = c(0, 1)) +
+  facet_grid(scenario ~ treatment_subgroup) +
+  labs(
+    x = "Treatment effect (log HR) of active basket(s), null basket(s) fixed at 0",
+    y = "Rejection probability (TIER / power)"
+  ) +
+  theme_joint
+
+fig6_progn
+ggsave("results/plots_paper/joint/fig6_inference_baseline_delta_progn.png", fig6_progn, width = 9, height = 8)
+```
+
+## Critical values at two lambdas against the permutation tests
+
+```{r}
+#| label: rejection-tuning
+# Common baseline only. The permutation tests in these files only use lambda_2.
+methods_tuning <- c(
+  bts_db_stand_2 = "Critical Value (λ2)",
+  bts_db_stand_3 = "Critical Value (λ3)",
+  bts_db_perm    = "Stand. Permutation (λ2)",
+  bts_db_perm2   = "Cond. Permutation (λ2)"
+)
+
+rejection_tuning <- hr_data_noprogn %>%
+  filter(method %in% names(methods_tuning)) %>%
+  mutate(method_label = factor(method, levels = names(methods_tuning), labels = methods_tuning)) %>%
+  group_by(scenario, treatment_subgroup, active, method_label, hr) %>%
+  summarise(rejection = mean(rejected, na.rm = TRUE), .groups = "drop")
+```
+
+```{r}
+#| label: fig-tuning
+fig_tuning <- rejection_tuning %>%
+  ggplot(aes(log(hr), rejection, color = method_label, linetype = method_label)) +
+  geom_rect(data = filter(active_baskets, scenario != "Global null"), aes(fill = active),
+            xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf,
+            inherit.aes = FALSE, alpha = 0.06, show.legend = FALSE) +
+  geom_text(data = filter(active_baskets, scenario != "Global null"), aes(label = ifelse(active, "H[1]", "H[0]")),
+            x = Inf, y = Inf, hjust = 1.3, vjust = 1.4, size = 3.5,
+            inherit.aes = FALSE, parse = TRUE) +
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "firebrick")) +
+  geom_hline(yintercept = 0.05, color = "grey50", linewidth = 0.3, linetype = "dashed") +
+  geom_line(linewidth = 0.4) +
+  geom_point(size = 0.8) +
+  scale_color_manual(values = c("firebrick", "darkorange2", "steelblue", "purple3"), name = "Inference / tuning:") +
+  scale_linetype_manual(values = c("solid", "dashed", "solid", "dashed"), guide = "none") +
+  scale_y_continuous(limits = c(0, 1)) +
+  facet_grid(scenario ~ treatment_subgroup) +
+  labs(
+    x = "Treatment effect (log HR) of active basket(s), null basket(s) fixed at 0",
+    y = "Rejection probability (TIER / power)"
+  ) +
+  theme_joint
+
+fig_tuning
+ggsave("results/plots_paper/joint/fig_inference_tuning_hr_noprogn.png", fig_tuning, width = 9, height = 8)
+```
+
+## Inference procedures at two lambdas
+
+Partial alternative with prognostic differences.
+
+```{r}
+#| label: lambda-methods
+lambda_methods <- tribble(
+  ~method,                      ~analysis_method, ~inference_method,    ~lambda,
+  "bts_db_stand_2",             "Common BL",      "Critical Value",     "log( λ ) = -6",
+  "bts_db_stand_3",             "Common BL",      "Critical Value",     "log( λ ) = -4",
+  "bts_db_strata_stand_2",      "Strat. BL",      "Critical Value",     "log( λ ) = -6",
+  "bts_db_strata_stand_3",      "Strat. BL",      "Critical Value",     "log( λ ) = -4",
+  "bts_db_perm_lambda2",        "Common BL",      "Stand. Permutation", "log( λ ) = -6",
+  "bts_db_perm_lambda3",        "Common BL",      "Stand. Permutation", "log( λ ) = -4",
+  "bts_db_perm_strat_lambda2",  "Strat. BL",      "Stand. Permutation", "log( λ ) = -6",
+  "bts_db_perm_strat_lambda3",  "Strat. BL",      "Stand. Permutation", "log( λ ) = -4",
+  "bts_db_perm2_lambda2",       "Common BL",      "Cond. Permutation",  "log( λ ) = -6",
+  "bts_db_perm2_lambda3",       "Common BL",      "Cond. Permutation",  "log( λ ) = -4",
+  "bts_db_perm2_strat_lambda2", "Strat. BL",      "Cond. Permutation",  "log( λ ) = -6",
+  "bts_db_perm2_strat_lambda3", "Strat. BL",      "Cond. Permutation",  "log( λ ) = -4"
+) %>%
+  mutate(
+    inference_method = fct_inorder(inference_method),
+    lambda           = fct_inorder(lambda)
+  )
+```
+
+```{r}
+#| label: rejection-lambda
+# The first file has the permutation tests, the second one the critical values
+lambda_data <- bind_rows(
+  "Partial alternative" = readRDS("results/simulation_analysis_2a_hr_heterog/combined_iterations_170926_progn_perm.rds") %>% select(any_of(columns)),
+  "Partial alternative" = readRDS("results/simulation_analysis_2a_hr_heterog/combined_iterations_190826_progn.rds") %>% select(any_of(columns)),
+  .id = "scenario"
+) %>%
+  filter(design == "bts", prev == "equal") %>%
+  mutate(
+    scenario = factor(scenario, levels = scenario_levels),
+    # no result if the model did not fit
+    B1 = ifelse(is.na(test_coeff), NA, test_result),
+    B2 = ifelse(is.na(test_coeff_T2), NA, test_result_T2),
+    B3 = ifelse(is.na(test_coeff_T3), NA, test_result_T3)
+  ) %>%
+  pivot_longer(B1:B3, names_to = "treatment_subgroup", values_to = "rejected") %>%
+  left_join(active_baskets, by = c("scenario", "treatment_subgroup"))
+
+stopifnot(all(lambda_methods$method %in% lambda_data$method))
+
+rejection_lambda <- lambda_data %>%
+  inner_join(lambda_methods, by = "method") %>%
+  group_by(scenario, treatment_subgroup, active, analysis_method, inference_method, lambda, hr) %>%
+  summarise(
+    n_missing = sum(is.na(rejected)),
+    n_valid   = sum(!is.na(rejected)),
+    rejection = mean(rejected, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+count(rejection_lambda, n_valid)  # replicates per point
+```
+
+```{r}
+#| label: fig-lambda-full
+#| fig-height: 6.4
+# The grey band is the 95% Monte Carlo error around alpha
+mc_error <- 1.96 * sqrt(0.05 * 0.95 / min(rejection_lambda$n_valid))
+
+fig_lambda <- ggplot(rejection_lambda,
+                     aes(log(hr), rejection, color = analysis_method,
+                         linetype = inference_method, shape = inference_method)) +
+  geom_rect(data = filter(active_baskets, scenario == "Partial alternative"), aes(fill = active),
+            xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf,
+            inherit.aes = FALSE, alpha = 0.06, show.legend = FALSE) +
+  geom_text(data = filter(active_baskets, scenario == "Partial alternative"), aes(label = ifelse(active, "H[1]", "H[0]")),
+            x = Inf, y = Inf, hjust = 1.3, vjust = 1.4, size = 3.5,
+            inherit.aes = FALSE, parse = TRUE) +
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "firebrick")) +
+  annotate("rect", xmin = -Inf, xmax = Inf, ymin = 0.05 - mc_error, ymax = 0.05 + mc_error,
+           fill = "grey70", alpha = 0.25) +
+  geom_hline(yintercept = 0.05, color = "grey40", linewidth = 0.3) +
+  geom_line(linewidth = 0.4) +
+  geom_point(size = 1) +
+  scale_color_manual(
+    values = c("Common BL" = "firebrick", "Strat. BL" = "#D08C00"),
+    name = "Baseline variant:"
+  ) +
+  scale_linetype_manual(
+    values = c("Critical Value" = "solid", "Stand. Permutation" = "dashed", "Cond. Permutation" = "dotdash"),
+    name = "Inference procedure:"
+  ) +
+  scale_shape_manual(
+    values = c("Critical Value" = 16, "Stand. Permutation" = 4, "Cond. Permutation" = 17),
+    name = "Inference procedure:"
+  ) +
+  facet_grid(lambda ~ treatment_subgroup) +
+  labs(x = "Treatment effect (log HR) of active basket(s), null basket(s) fixed at 0", y = "Rejection probability (TIER / power)") +
+  theme_joint
+
+fig_lambda_full <- fig_lambda + coord_cartesian(ylim = c(0, 1))
+
+fig_lambda_full
+ggsave("results/plots_paper/joint/inference_perm_progn_full.png", fig_lambda_full, width = 9, height = 6.4)
+```
+
+```{r}
+#| label: fig-lambda-zoom
+#| fig-height: 6.4
+# Zoom in on the type I error rate
+fig_lambda_zoom <- fig_lambda +
+  scale_y_continuous(breaks = seq(0, 1, 0.025)) +
+  coord_cartesian(ylim = c(0, 0.15))
+
+fig_lambda_zoom
+ggsave("results/plots_paper/joint/inference_perm_progn_tier_zoom.png", fig_lambda_zoom, width = 9, height = 6.4)
+```

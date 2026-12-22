@@ -1,0 +1,24 @@
+# R / RStudio / Quarto
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+.quarto/
+**/*.quarto_ipynb
+*_cache/
+*_files/
+plots/*.html
+Rplots.pdf
+
+# macOS
+.DS_Store
+._*
+
+# Local only
+NOTES_private.md
+_to_delete/
+/hpc/
+*.bak
+
+# Results are not part of the repository; all scripts write them to results/
+results/

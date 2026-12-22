@@ -1,0 +1,588 @@
+---
+title: "Sample size variation in a three-basket trial: calibration, rejection rates and bias"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+This report examines how the operating characteristics of the basket trialnanalysis methods change with the total sample size $N \in \{120, 240, 480, 960\}$.
+
+First, the treatment effect is **calibrated** for each $N$: we find the common log hazard ratio $\delta_N$ at which the pooled analysis reaches 90% power (roughly $\delta_N \approx -0.6\sqrt{120/N}$). Scaling the effect this way keeps the testing problem comparably hard across sample sizes, so differences between methods are not driven simply by more data.
+
+Using these calibrated effects, the methods (pooled, shared control, individual, and dynamic borrowing with a common or stratified baseline, each with a standard and a more aggressive penalty) are compared across four scenarios: global null, single, partial and global alternative. Critical values for dynamic borrowing are calibrated under the global null, separately for each $N$ and basket. For each basket we report the rejection probability (type I error under $H_0$, power under $H_1$) and the bias of the estimated log hazard ratio.
+
+```{r}
+#| label: setup
+#| include: false
+
+# load all functions
+library(here)
+source(here("data_generating/rct_trial.R"))
+source(here("data_generating/basket_trial.R"))
+source(here("analysis/dynamic_borrowing.R"))
+source(here("analysis/pooled_analysis.R"))
+source(here("analysis/separate_analysis.R"))
+source(here("analysis/interim_analysis.R"))
+
+source(here("utils/helper_functions.R"))
+source(here("utils/__init__.R"))
+
+numCores <- detectCores() - 2
+
+plan(sequential)
+plan(multisession, workers = numCores)
+```
+
+# Selecting the treatment effect magnitudes
+
+```{r}
+#| label: parameters
+
+monthfrac <- 365.25 / 12
+
+## Prevalences
+equal <- c(1/3, 1/3, 1/3)
+names(equal) <- c("p1", "p2", "p3")
+
+## Simulation
+NSim <- 5000
+threshold <- 50
+
+## Survival time and hazard
+MST_SoC <- 12 * monthfrac # in days
+h_SoC <- log(2) / MST_SoC
+h0 <- h_SoC
+
+beta_Treat <- 0
+no_prog <- c(0, 0, 0)
+alpha_sign <- 0.05
+target <- 0.9
+```
+
+## N = 120
+
+```{r}
+
+vary_coeff <- seq(-0.70, -0.50, 0.025)
+
+d <- matrix(c(vary_coeff, vary_coeff, vary_coeff), ncol = 3, byrow = FALSE)
+delta_list <- apply(d, 1, as.list)
+
+trials <- seq(1, NSim)
+comb <- expand.grid(trial = trials, delta = delta_list)
+
+bts_max <- future_pmap(list(trial = comb$trial, d = comb$delta), function(trial, d) {
+  simulate_single_trial_basket(
+    trial = trial,
+    h0 = h0,
+    N = 120,
+    threshold = 25,
+    stopfull = TRUE,
+    probabilities = equal,
+    treatments = c("T1", "T2", "T3"),
+    beta = no_prog,
+    delta = unlist(d),
+    beta_Treat = 0,
+    RR = 5 / monthfrac,
+    recruitment = "max"
+  )
+}, .options = furrr_options(seed = TRUE))
+
+bts_max <- map2(bts_max, split(comb["delta"], 1:nrow(comb)), function(df, row) {
+  bind_cols(df, row)
+})
+
+bts_pooled.results_120 <- future_map(bts_max, pooled_analysis, alpha_sign = 0.05, .options = furrr_options(seed = TRUE)) %>%
+  map_df(~ .x %>% as_tibble())
+
+power_120 <- bts_pooled.results_120 %>% group_by(true_coeff) %>%
+  summarize(power = mean(test_result, na.rm = TRUE),
+            n = sum(!is.na(test_result))) %>%
+  mutate(N = 120, HR = exp(true_coeff), mc_se = sqrt(power * (1 - power) / n))
+```
+
+```{r}
+power_120 %>%
+  ggplot(., aes(x = true_coeff, y = power)) +
+  geom_line() +
+  geom_point() +
+  geom_errorbar(aes(ymin = power - 1.96 * mc_se, ymax = power + 1.96 * mc_se), width = 0.005) +
+  geom_hline(yintercept = target, linetype = "dashed") +
+  labs(x = "true_coeff for T1, T2 and T3", y = "Power (pooled analysis)") +
+  theme_minimal()
+
+knitr::kable(power_120, digits = 3)
+```
+
+## N = 240
+
+```{r}
+vary_coeff <- seq(-0.50, -0.35, 0.025)
+
+d <- matrix(c(vary_coeff, vary_coeff, vary_coeff), ncol = 3, byrow = FALSE)
+delta_list <- apply(d, 1, as.list)
+
+trials <- seq(1, NSim)
+comb <- expand.grid(trial = trials, delta = delta_list)
+
+bts_max <- future_pmap(list(trial = comb$trial, d = comb$delta), function(trial, d) {
+  simulate_single_trial_basket(
+    trial = trial,
+    h0 = h0,
+    N = 240,
+    threshold = threshold,
+    stopfull = TRUE,
+    probabilities = equal,
+    treatments = c("T1", "T2", "T3"),
+    beta = no_prog,
+    delta = unlist(d),
+    beta_Treat = 0,
+    RR = 5 / monthfrac,
+    recruitment = "max"
+  )
+}, .options = furrr_options(seed = TRUE))
+
+bts_max <- map2(bts_max, split(comb["delta"], 1:nrow(comb)), function(df, row) {
+  bind_cols(df, row)
+})
+
+bts_pooled.results_240 <- future_map(bts_max, pooled_analysis, alpha_sign = 0.05, .options = furrr_options(seed = TRUE)) %>%
+  map_df(~ .x %>% as_tibble())
+
+power_240 <- bts_pooled.results_240 %>% group_by(true_coeff) %>%
+  summarize(power = mean(test_result, na.rm = TRUE),
+            n = sum(!is.na(test_result))) %>%
+  mutate(N = 240, HR = exp(true_coeff), mc_se = sqrt(power * (1 - power) / n))
+```
+
+```{r}
+power_240 %>%
+  ggplot(., aes(x = true_coeff, y = power)) +
+  geom_line() +
+  geom_point() +
+  geom_errorbar(aes(ymin = power - 1.96 * mc_se, ymax = power + 1.96 * mc_se), width = 0.005) +
+  geom_hline(yintercept = target, linetype = "dashed") +
+  labs(x = "true_coeff for T1, T2 and T3", y = "Power (pooled analysis)") +
+  theme_minimal()
+
+knitr::kable(power_240, digits = 3)
+```
+
+## N = 480
+
+```{r}
+vary_coeff <- seq(-0.35, -0.25, 0.0125)
+
+d <- matrix(c(vary_coeff, vary_coeff, vary_coeff), ncol = 3, byrow = FALSE)
+delta_list <- apply(d, 1, as.list)
+
+trials <- seq(1, NSim)
+comb <- expand.grid(trial = trials, delta = delta_list)
+
+bts_max <- future_pmap(list(trial = comb$trial, d = comb$delta), function(trial, d) {
+  simulate_single_trial_basket(
+    trial = trial,
+    h0 = h0,
+    N = 480,
+    threshold = threshold,
+    stopfull = TRUE,
+    probabilities = equal,
+    treatments = c("T1", "T2", "T3"),
+    beta = no_prog,
+    delta = unlist(d),
+    beta_Treat = 0,
+    RR = 5 / monthfrac,
+    recruitment = "max"
+  )
+}, .options = furrr_options(seed = TRUE))
+
+bts_max <- map2(bts_max, split(comb["delta"], 1:nrow(comb)), function(df, row) {
+  bind_cols(df, row)
+})
+
+bts_pooled.results_480 <- future_map(bts_max, pooled_analysis, alpha_sign = 0.05, .options = furrr_options(seed = TRUE)) %>%
+  map_df(~ .x %>% as_tibble())
+
+power_480 <- bts_pooled.results_480 %>% group_by(true_coeff) %>%
+  summarize(power = mean(test_result, na.rm = TRUE),
+            n = sum(!is.na(test_result))) %>%
+  mutate(N = 480, HR = exp(true_coeff), mc_se = sqrt(power * (1 - power) / n))
+```
+
+```{r}
+power_480 %>%
+  ggplot(., aes(x = true_coeff, y = power)) +
+  geom_line() +
+  geom_point() +
+  geom_errorbar(aes(ymin = power - 1.96 * mc_se, ymax = power + 1.96 * mc_se), width = 0.005) +
+  geom_hline(yintercept = target, linetype = "dashed") +
+  labs(x = "true_coeff for T1, T2 and T3", y = "Power (pooled analysis)") +
+  theme_minimal()
+
+knitr::kable(power_480, digits = 3)
+```
+
+## N = 960
+
+```{r}
+vary_coeff <- seq(-0.25, -0.15, 0.0125)
+
+d <- matrix(c(vary_coeff, vary_coeff, vary_coeff), ncol = 3, byrow = FALSE)
+delta_list <- apply(d, 1, as.list)
+
+trials <- seq(1, NSim)
+comb <- expand.grid(trial = trials, delta = delta_list)
+
+bts_max <- future_pmap(list(trial = comb$trial, d = comb$delta), function(trial, d) {
+  simulate_single_trial_basket(
+    trial = trial,
+    h0 = h0,
+    N = 960,
+    threshold = threshold,
+    stopfull = TRUE,
+    probabilities = equal,
+    treatments = c("T1", "T2", "T3"),
+    beta = no_prog,
+    delta = unlist(d),
+    beta_Treat = 0,
+    RR = 5 / monthfrac,
+    recruitment = "max"
+  )
+}, .options = furrr_options(seed = TRUE))
+
+bts_max <- map2(bts_max, split(comb["delta"], 1:nrow(comb)), function(df, row) {
+  bind_cols(df, row)
+})
+
+bts_pooled.results_960 <- future_map(bts_max, pooled_analysis, alpha_sign = 0.05, .options = furrr_options(seed = TRUE)) %>%
+  map_df(~ .x %>% as_tibble())
+
+power_960 <- bts_pooled.results_960 %>% group_by(true_coeff) %>%
+  summarize(power = mean(test_result, na.rm = TRUE),
+            n = sum(!is.na(test_result))) %>%
+  mutate(N = 960, HR = exp(true_coeff), mc_se = sqrt(power * (1 - power) / n))
+```
+
+```{r}
+power_960 %>%
+  ggplot(., aes(x = true_coeff, y = power)) +
+  geom_line() +
+  geom_point() +
+  geom_errorbar(aes(ymin = power - 1.96 * mc_se, ymax = power + 1.96 * mc_se), width = 0.005) +
+  geom_hline(yintercept = target, linetype = "dashed") +
+  labs(x = "true_coeff for T1, T2 and T3", y = "Power (pooled analysis)") +
+  theme_minimal()
+
+knitr::kable(power_960, digits = 3)
+```
+
+## Summary
+
+```{r}
+
+all_power <- bind_rows(power_120, power_240, power_480, power_960)
+
+# HR at which the power reaches 90% (linear interpolation)
+target_hr <- all_power %>% group_by(N) %>%
+  summarize(HR = exp(approx(power, true_coeff, xout = target, ties = mean)$y),
+            true_coeff = approx(power, true_coeff, xout = target, ties = mean)$y)
+
+knitr::kable(target_hr, digits = 3)
+
+target_hr %>%
+  ggplot(., aes(x = N, y = HR)) +
+  geom_line() +
+  geom_point() +
+  labs(x = "Sample size", y = "HR for 90% power") +
+  theme_minimal()
+
+all_power %>%
+  ggplot(., aes(x = HR, y = power, colour = factor(N))) +
+  geom_line() +
+  geom_point() +
+  geom_hline(yintercept = target, linetype = "dashed") +
+  labs(x = "HR for T1, T2 and T3", y = "Power (pooled analysis)", colour = "N") +
+  theme_minimal()
+```
+
+# Simulation results
+
+## Basket-wise rejection by sample size
+
+Rejection probability (TIER / power) of the analysis methods as a function of the
+total sample size $N$, with the treatment effect in the active baskets scaled with $N$ as calibrated above. Prevalence is fixed to equal prevalence and prognostic setting to no prognostic differences. We used $n_{sim}=20{,}000$ repetitions per $N$ and scenario.
+
+```{r}
+
+## 1. Read the 20,000-trial HPC results -------------------------------------
+## Reduced files (one row per trial and method), created from the full HPC
+## output by plots/prepare_sample_size_hpc.R. N is the total sample size.
+
+ss_files <- c("Global null"         = "results/sample_size_hpc/1b.csv.gz",
+              "Single alternative"  = "results/sample_size_hpc/3a.csv.gz",
+              "Partial alternative" = "results/sample_size_hpc/2a.csv.gz",
+              "Global alternative"  = "results/sample_size_hpc/1a.csv.gz")
+
+all_results <- purrr::imap_dfr(ss_files, function(path, scen)
+  readr::read_csv(here(path), show_col_types = FALSE) %>% mutate(scenario = scen))
+
+## 4. Keep the bts design and the five methods, with readable names ----------
+
+all_results <- all_results %>%
+  filter(design == "bts") %>%
+  filter(method %in% c("bts_pooled", "bts_filt", "bts_strat",
+                       "bts_db_stand_2", "bts_db_strata_stand_2",
+                       "bts_db_stand_3", "bts_db_strata_stand_3")) %>%
+  mutate(method = case_when(
+    method == "bts_pooled"            ~ "Pooled",
+    method == "bts_filt"              ~ "Shared control",
+    method == "bts_strat"             ~ "Individual",
+    method == "bts_db_stand_2"        ~ "DB (common baseline)",
+    method == "bts_db_strata_stand_2" ~ "DB (stratified baseline)",
+    method == "bts_db_stand_3"        ~ "DB (common baseline, aggressive)",
+    method == "bts_db_strata_stand_3" ~ "DB (stratified baseline, aggressive)"
+  ))
+
+## 5. Critical values for dynamic borrowing, from the global null -------------
+## DB rejects when test_coeff < cv. The cv is the 5% quantile of test_coeff
+## under the global null, separately for each DB method, each N and each basket.
+
+db_methods <- c("DB (common baseline)", "DB (stratified baseline)",
+                "DB (common baseline, aggressive)", "DB (stratified baseline, aggressive)")
+
+cv_table <- all_results %>%
+  filter(scenario == "Global null") %>%
+  filter(method %in% db_methods) %>%
+  group_by(method, N) %>%
+  summarise(cv_B1 = quantile(test_coeff,    probs = 0.05, na.rm = TRUE),
+            cv_B2 = quantile(test_coeff_T2, probs = 0.05, na.rm = TRUE),
+            cv_B3 = quantile(test_coeff_T3, probs = 0.05, na.rm = TRUE),
+            n_sim = n(),
+            .groups = "drop")
+
+## (All scenarios now have 20,000 trials, so no subsetting of the global null.)
+
+all_results <- all_results %>%
+  left_join(cv_table %>% select(-n_sim), by = c("method", "N"))
+
+all_results <- all_results %>%
+  mutate(
+    B1 = case_when(is.na(test_coeff)          ~ NA,
+                   method %in% db_methods     ~ test_coeff < cv_B1,
+                   TRUE                       ~ test_result),
+    B2 = case_when(is.na(test_coeff_T2)       ~ NA,
+                   method %in% db_methods     ~ test_coeff_T2 < cv_B2,
+                   TRUE                       ~ test_result_T2),
+    B3 = case_when(is.na(test_coeff_T3)       ~ NA,
+                   method %in% db_methods     ~ test_coeff_T3 < cv_B3,
+                   TRUE                       ~ test_result_T3)
+  )
+
+all_results <- all_results %>%
+  mutate(
+    B2 = if_else(method == "Pooled", B1, B2),
+    B3 = if_else(method == "Pooled", B1, B3)
+  )
+
+## 7. Rejection rate per scenario, N, method and basket -----------------------
+
+ss_rej <- all_results %>%
+  select(scenario, N, method, B1, B2, B3) %>%
+  pivot_longer(c(B1, B2, B3), names_to = "basket", values_to = "reject") %>%
+  group_by(scenario, N, method, basket) %>%
+  summarise(rate = mean(reject, na.rm = TRUE),
+            n    = sum(!is.na(reject)),
+            .groups = "drop")
+
+## Put scenarios and methods in a fixed order for the plot
+ss_rej$scenario <- factor(ss_rej$scenario,
+                          levels = c("Global null", "Single alternative",
+                                     "Partial alternative", "Global alternative"))
+ss_rej$method <- factor(ss_rej$method,
+                        levels = c("Pooled", "Shared control", "Individual",
+                                   "DB (common baseline)", "DB (common baseline, aggressive)",
+                                   "DB (stratified baseline)", "DB (stratified baseline, aggressive)"))
+
+ss_active <- all_results %>%
+  group_by(scenario) %>%
+  summarise(B1 = any(hr  < 1),
+            B2 = any(hr2 < 1),
+            B3 = any(hr3 < 1),
+            .groups = "drop") %>%
+  pivot_longer(c(B1, B2, B3), names_to = "basket", values_to = "active")
+
+ss_active$label <- if_else(ss_active$active, "H[1]", "H[0]")
+ss_active$scenario <- factor(ss_active$scenario, levels = levels(ss_rej$scenario))
+
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 9
+
+ss_rej$log2_N <- log2(ss_rej$N)
+
+p_ss <- ggplot(ss_rej, aes(x = log2_N, y = rate, colour = method, linetype = method)) +
+  geom_rect(data = ss_active,
+            aes(xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf, fill = active),
+            inherit.aes = FALSE, alpha = 0.06, show.legend = FALSE) +
+  geom_text(data = ss_active,
+            aes(x = Inf, y = Inf, label = label),
+            inherit.aes = FALSE, parse = TRUE,
+            hjust = 1.3, vjust = 1.4, size = 3.5) +
+
+  ## nominal 5% level
+  geom_hline(data = filter(ss_active, !active),
+             aes(yintercept = 0.05), colour = "grey50",
+             linewidth = 0.3, linetype = "dashed")  +
+
+  ## the results
+  geom_line(linewidth = 0.4) +
+  geom_point(size = 0.8) +
+
+  ## colours and line types
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "firebrick")) +
+  scale_colour_manual(name = "Method:",
+                      values = c("Pooled"                   = "dodgerblue",
+                                 "Shared control"           = "green3",
+                                 "Individual"               = "orchid2",
+                                 "DB (common baseline)"     = "firebrick",
+                                 "DB (stratified baseline)" = "goldenrod1",
+                                 "DB (common baseline, aggressive)"     = "firebrick",
+                                 "DB (stratified baseline, aggressive)" = "goldenrod1")) +
+  scale_linetype_manual(name = "Method:",
+                        values = c("Pooled"                   = "dashed",
+                                   "Shared control"           = "solid",
+                                   "Individual"               = "solid",
+                                   "DB (common baseline)"     = "solid",
+                                   "DB (stratified baseline)" = "solid",
+                                   "DB (common baseline, aggressive)"     = "dotted",
+                                   "DB (stratified baseline, aggressive)" = "dotted")) +
+  guides(colour = guide_legend(nrow = 2, byrow = FALSE)) +
+
+  ## x axis: positions are log2(N), tick labels show N itself
+  scale_x_continuous(breaks = log2(c(120, 240, 480, 960)),
+                     labels = c(120, 240, 480, 960)) +
+
+  ## one panel per scenario (rows) and basket (columns)
+  facet_grid(scenario ~ basket, scales = "free_y") +
+
+  ## y axis: 0-0.2 for the global null row, 0-1 for the other rows
+  ggh4x::facetted_pos_scales(y = list(
+    scenario == "Global null" ~ scale_y_continuous(limits = c(0, 0.2),
+                                                   breaks = c(0, 0.05, 0.1, 0.15, 0.2)),
+    scenario != "Global null" ~ scale_y_continuous(limits = c(0, 1),
+                                                   breaks = c(0, 0.25, 0.5, 0.75, 1))
+  )) +
+
+  labs(x = "Total sample size N",
+       y = "Rejection probability (TIER / power)") +
+  theme_bw() +
+  theme(legend.position = "bottom",
+        strip.background = element_rect(fill = "white"))
+
+ggsave(here("results/sample_size_variation/fig_ss_rejection.png"), p_ss, width = 9, height = 8)
+
+p_ss
+```
+
+## Basket-wise bias by sample size
+
+Bias was defined as the mean difference between the estimated and true log
+hazard ratio of basket $i$ over the $n_{sim}$ simulated trials,
+$\widehat{\operatorname{Bias}}_i = \frac{1}{n_{sim}}\sum_{r=1}^{n_{sim}}(\hat\theta_{i,r} - \theta_i)$.
+Since benefit corresponds to $\theta_i < 0$, negative bias indicates an
+overestimated treatment benefit (a spurious benefit under $H_0$) and positive
+bias an underestimated one. 
+
+```{r}
+
+## 1. One bias column per basket, long format (Pooled dropped) ---------------
+
+bias_long <- all_results %>%
+  filter(method != "Pooled") %>%
+  select(scenario, N, method, bias, bias_T2, bias_T3) %>%
+  rename(B1 = bias, B2 = bias_T2, B3 = bias_T3) %>%
+  pivot_longer(c(B1, B2, B3), names_to = "basket", values_to = "bias")
+
+## 2. Mean bias and Monte Carlo standard error per point ----------------------
+
+ss_bias <- bias_long %>%
+  group_by(scenario, N, method, basket) %>%
+  summarise(n_sim     = sum(!is.na(bias)),
+            mean_bias = mean(bias, na.rm = TRUE),
+            se        = sd(bias, na.rm = TRUE) / sqrt(n_sim),
+            .groups = "drop")
+
+## Same order as the rejection plot
+ss_bias$scenario <- factor(ss_bias$scenario,
+                           levels = c("Global null", "Single alternative",
+                                      "Partial alternative", "Global alternative"))
+ss_bias$method <- factor(ss_bias$method,
+                         levels = c("Shared control", "Individual",
+                                    "DB (common baseline)", "DB (common baseline, aggressive)",
+                                    "DB (stratified baseline)", "DB (stratified baseline, aggressive)"))
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 9
+#|
+ss_bias$log2_N <- log2(ss_bias$N)
+
+p_bias <- ggplot(ss_bias, aes(x = log2_N, y = mean_bias, colour = method, linetype = method)) +
+  geom_rect(data = ss_active,
+            aes(xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf, fill = active),
+            inherit.aes = FALSE, alpha = 0.06, show.legend = FALSE) +
+  geom_text(data = ss_active,
+            aes(x = Inf, y = Inf, label = label),
+            inherit.aes = FALSE, parse = TRUE,
+            hjust = 1.3, vjust = 1.4, size = 3.5) +
+
+  ## zero bias
+  geom_hline(yintercept = 0, colour = "grey50", linewidth = 0.3) +
+
+  ## the results, slightly dodged so the error bars don't overlap
+  geom_line(linewidth = 0.4) +
+  geom_point(size = 0.8) +
+
+  ## colours and line types
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "firebrick")) +
+  scale_colour_manual(name = "Method:",
+                      values = c("Shared control"           = "green3",
+                                 "Individual"               = "orchid2",
+                                 "DB (common baseline)"     = "firebrick",
+                                 "DB (stratified baseline)" = "goldenrod1",
+                                 "DB (common baseline, aggressive)"     = "firebrick",
+                                 "DB (stratified baseline, aggressive)" = "goldenrod1")) +
+  scale_linetype_manual(name = "Method:",
+                        values = c("Shared control"           = "solid",
+                                   "Individual"               = "solid",
+                                   "DB (common baseline)"     = "solid",
+                                   "DB (stratified baseline)" = "solid",
+                                   "DB (common baseline, aggressive)"     = "dotted",
+                                   "DB (stratified baseline, aggressive)" = "dotted")) +
+  guides(colour = guide_legend(nrow = 2, byrow = FALSE)) +
+
+  ## x axis: positions are log2(N), tick labels show N itself
+  scale_x_continuous(breaks = log2(c(120, 240, 480, 960)),
+                     labels = c(120, 240, 480, 960)) +
+
+  ## one panel per scenario (rows) and basket (columns), same y axis everywhere
+  facet_grid(scenario ~ basket) +
+
+  labs(x = "Total sample size N",
+       y = "Bias of the log hazard ratio estimate") +
+  theme_bw() +
+  theme(legend.position = "bottom",
+        strip.background = element_rect(fill = "white"))
+
+ggsave(here("results/sample_size_variation/fig_ss_bias.png"), p_bias, width = 9, height = 8)
+
+p_bias
+```
